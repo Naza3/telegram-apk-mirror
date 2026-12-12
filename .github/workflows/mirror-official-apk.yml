@@ -42,8 +42,6 @@ jobs:
           fi
 
           CERT_SHA256=$("$APKSIGNER" verify --print-certs Telegram.apk | grep -i "certificate SHA-256 digest" | head -n 1 | awk '{print $NF}')
-          echo "Verified official cert SHA-256: $CERT_SHA256"
-
           TAG="official-v${VERSION_NAME}-${VERSION_CODE}"
           APK_NAME="Telegram-${VERSION_NAME}-${VERSION_CODE}-official.apk"
           mv Telegram.apk "$APK_NAME"
@@ -55,29 +53,205 @@ jobs:
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
           echo "cert_sha256=${CERT_SHA256}" >> "$GITHUB_OUTPUT"
 
-      - name: Publish to GitHub Releases (if new version)
+      - name: Check if release already exists
+        id: check
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ steps.info.outputs.tag }}"
-          VERSION_NAME="${{ steps.info.outputs.version_name }}"
-          VERSION_CODE="${{ steps.info.outputs.version_code }}"
-          APK_NAME="${{ steps.info.outputs.apk_name }}"
-          CERT_SHA256="${{ steps.info.outputs.cert_sha256 }}"
-          FILE_SHA256=$(awk '{print $1}' "${APK_NAME}.sha256")
-
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "Release ${TAG} already exists, skipping."
-            exit 0
+          if gh release view "${{ steps.info.outputs.tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Fetch bilingual changelog & generate release notes
+        if: steps.check.outputs.exists == 'false'
+        env:
+          VERSION_NAME: ${{ steps.info.outputs.version_name }}
+          VERSION_CODE: ${{ steps.info.outputs.version_code }}
+          APK_NAME: ${{ steps.info.outputs.apk_name }}
+          CERT_SHA256: ${{ steps.info.outputs.cert_sha256 }}
+          # 以下两项可选：不填默认走免费 Google 翻译双端点；填了自动优先走微软 Azure Translator (F0 免费层)
+          AZURE_TRANSLATOR_KEY: ${{ secrets.AZURE_TRANSLATOR_KEY }}
+          AZURE_TRANSLATOR_REGION: ${{ secrets.AZURE_TRANSLATOR_REGION }}
+        run: |
+          FILE_SHA256=$(awk '{print $1}' "${APK_NAME}.sha256")
+          export FILE_SHA256
+
+          python3 - <<'PY'
+          import html, json, os, re, urllib.parse, urllib.request
+          from pathlib import Path
+
+          def fetch(url, timeout=15):
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              return urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "ignore")
+
+          def clean_html(s):
+              s = re.sub(r'<br\s*/?>', '\n', s, flags=re.I)
+              s = re.sub(r'<[^>]+>', '', s)
+              return html.unescape(s).strip()
+
+          # --- 三级翻译引擎（Azure 官方 F0 -> Google gtx -> Google clients5）---
+          def translate_azure(text):
+              key = os.environ.get("AZURE_TRANSLATOR_KEY", "").strip()
+              if not key:
+                  return ""
+              region = os.environ.get("AZURE_TRANSLATOR_REGION", "global").strip() or "global"
+              req = urllib.request.Request(
+                  "https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&from=en&to=zh-Hans",
+                  data=json.dumps([{"Text": text}]).encode("utf-8"),
+                  headers={
+                      "Ocp-Apim-Subscription-Key": key,
+                      "Ocp-Apim-Subscription-Region": region,
+                      "Content-Type": "application/json",
+                  },
+                  method="POST",
+              )
+              res = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8"))
+              return res[0]["translations"][0]["text"].strip()
+
+          def translate_google_gtx(text):
+              q = urllib.parse.urlencode({"client": "gtx", "sl": "en", "tl": "zh-CN", "dt": "t", "q": text})
+              res = json.loads(fetch(f"https://translate.googleapis.com/translate_a/single?{q}", timeout=10))
+              return "".join(seg[0] for seg in res[0] if seg and seg[0]).strip()
+
+          def translate_google_clients5(text):
+              q = urllib.parse.urlencode({"client": "dict-chrome-ex", "sl": "en", "tl": "zh-CN", "q": text})
+              res = json.loads(fetch(f"https://clients5.google.com/translate_a/t?{q}", timeout=10))
+              if isinstance(res, list) and res:
+                  first = res[0]
+                  return (first[0] if isinstance(first, list) else str(first)).strip()
+              return ""
+
+          def en_to_zh(text):
+              if not text or not text.strip():
+                  return ""
+              for fn in (translate_azure, translate_google_gtx, translate_google_clients5):
+                  try:
+                      out = fn(text)
+                      if out:
+                          return out
+                  except Exception:
+                      continue
+              return ""
+
+          def batch_en_to_zh(items):
+              if not items:
+                  return []
+              sep = "\n§§§\n"
+              translated = en_to_zh(sep.join(items))
+              if translated:
+                  parts = [p.strip() for p in translated.split("§§§")]
+                  if len(parts) == len(items):
+                      return parts
+              return [en_to_zh(x) for x in items]
+
+          # --- 1. Google Play「新变化」原生中英双语 ---
+          def fetch_play_notes(lang):
+              try:
+                  page = fetch(f"https://play.google.com/store/apps/details?id=org.telegram.messenger&hl={lang}")
+                  m = re.search(r"AF_initDataCallback\(\{key:\s*'ds:5'.*?data:(\[.*?\]),\s*sideChannel:", page, re.S)
+                  if m:
+                      data = json.loads(m.group(1))
+                      raw = data[1][2][144][1][1]
+                      if isinstance(raw, str) and raw.strip():
+                          return clean_html(raw)
+              except Exception:
+                  pass
+              return ""
+
+          play_en = fetch_play_notes("en")
+          play_zh = fetch_play_notes("zh_CN")
+          if play_en and (not play_zh or play_zh == play_en):
+              play_zh = en_to_zh(play_en)
+
+          # --- 2. Telegram 官方博客最新主要更新（批量翻译为中英双语）---
+          blog_md = ""
+          try:
+              blog_index = fetch("https://telegram.org/blog")
+              m = re.search(r'href="(/blog/[^"]+)"', blog_index)
+              if m:
+                  post_url = "https://telegram.org" + m.group(1)
+                  post = fetch(post_url)
+                  title_m = re.search(r'<meta property="og:title" content="([^"]+)"', post)
+                  desc_m = re.search(r'<meta property="og:description" content="([^"]+)"', post)
+                  title_en = clean_html(title_m.group(1)) if title_m else ""
+                  desc_en = clean_html(desc_m.group(1)) if desc_m else ""
+                  sections_en = [clean_html(h) for h in re.findall(r'<h4>(.*?)</h4>', post, re.S) if clean_html(h)]
+
+                  items_en = [x for x in [title_en, desc_en] if x] + sections_en
+                  items_zh = batch_en_to_zh(items_en)
+                  idx = 0
+
+                  lines = []
+                  if title_en:
+                      t_zh = items_zh[idx]; idx += 1
+                      if t_zh and t_zh != title_en:
+                          lines.append(f"**[{t_zh}]({post_url})**")
+                          lines.append(f"*{title_en}*")
+                      else:
+                          lines.append(f"**[{title_en}]({post_url})**")
+                  if desc_en:
+                      d_zh = items_zh[idx]; idx += 1
+                      lines.append("")
+                      if d_zh and d_zh != desc_en:
+                          lines.append(d_zh)
+                          lines.append(f"> {desc_en}")
+                      else:
+                          lines.append(desc_en)
+                  if sections_en:
+                      lines.append("")
+                      for s_en in sections_en:
+                          s_zh = items_zh[idx]; idx += 1
+                          if s_zh and s_zh != s_en:
+                              lines.append(f"- **{s_zh}** — {s_en}")
+                          else:
+                              lines.append(f"- {s_en}")
+                  blog_md = "\n".join(lines)
+          except Exception:
+              pass
+
+          # --- 3. 拼装 Release 说明 ---
+          vname = os.environ["VERSION_NAME"]
+          vcode = os.environ["VERSION_CODE"]
+          fsha = os.environ["FILE_SHA256"]
+          csha = os.environ["CERT_SHA256"]
+
+          parts = [
+              "自动搬运自官网直链 https://telegram.org/dl/android/apk （原版未修改）/ Mirrored directly from official Telegram APK.",
+              "",
+              "### 安装包信息 / Package Info",
+              f"- 版本 / Version：`{vname}` (`versionCode: {vcode}`)",
+              "- 包名 / Package：`org.telegram.messenger.web`",
+              f"- APK SHA-256：`{fsha}`",
+              f"- 官方签名证书 / Official Cert SHA-256：`{csha}`",
+          ]
+
+          if play_zh or play_en:
+              parts += ["", "### Google Play 更新说明 / What's New"]
+              if play_zh:
+                  parts += ["**中文：**", play_zh]
+              if play_en and play_en != play_zh:
+                  parts += ["", "**English：**", play_en]
+
+          if blog_md:
+              parts += ["", "### 官方博客最新主要更新 / Latest Official Blog Update", blog_md]
+
+          Path("release_notes.md").write_text("\n".join(parts) + "\n", encoding="utf-8")
+          print(Path("release_notes.md").read_text(encoding="utf-8"))
+          PY
+
+      - name: Publish to GitHub Releases
+        if: steps.check.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ steps.info.outputs.version_name }}
+          VERSION_CODE: ${{ steps.info.outputs.version_code }}
+        run: |
+          TAG="${{ steps.info.outputs.tag }}"
+          APK_NAME="${{ steps.info.outputs.apk_name }}"
           gh release create "$TAG" "$APK_NAME" "${APK_NAME}.sha256" \
             --repo "${{ github.repository }}" \
             --target "${{ github.ref_name }}" \
             --title "Telegram Android ${VERSION_NAME} (${VERSION_CODE}) 官方原版" \
-            --notes "自动搬运自官网直链 https://telegram.org/dl/android/apk （原版未修改）。
-
-          - 版本：\`${VERSION_NAME}\` (versionCode: \`${VERSION_CODE}\`)
-          - 包名：\`org.telegram.messenger.web\`
-          - APK SHA-256：\`${FILE_SHA256}\`
-          - 官方签名证书 SHA-256：\`${CERT_SHA256}\`"
+            --notes-file release_notes.md
