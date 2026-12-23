@@ -2,8 +2,8 @@ name: Mirror Official Telegram Android APK
 
 on:
   schedule:
-    # 每 6 小时自动检查一次官网是否有新版本
-    - cron: '0 */6 * * *'
+    # 每 周五 12:08 分检查
+    - cron: '8 12 * * 5'
   workflow_dispatch:
 
 permissions:
